@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from mia._profiler import PROF
+from mia.core.hooks.steer_skip import resolve_skip_token_ids, token_skip_mask
 from mia.core.runner import StepView, install_request_arg_stash, require_v2_runner, step_view
 from mia.workers._common import iter_matched_modules, match_layer
 
@@ -137,7 +138,9 @@ def _steer_rows(rows: "torch.Tensor", cfg: Dict, data: Dict) -> "torch.Tensor":
 def _effective_key(cfg: Dict) -> tuple:
     method = cfg.get("method", "adjust_rs")
     coeff = float(cfg.get("coefficient", 0)) if method == "add_vector" else None
-    return (cfg.get("vector_path"), method, coeff)
+    key = (cfg.get("vector_path"), method, coeff)
+    skip = resolve_skip_token_ids(cfg)
+    return key + (skip,) if skip else key   # unchanged without skip_token_ids
 
 
 class SteerWorker:
@@ -289,10 +292,15 @@ class SteerWorker:
             mask = np.zeros(n_rows, dtype=bool)
             for lo, hi in spans:
                 mask[lo:hi] = True
-            if mask.all():
+            skip = resolve_skip_token_ids(cfg)
+            if mask.all() and not skip:
                 out = steered
                 continue
             keep = torch.from_numpy(mask).to(residuals.device, non_blocking=True)
+            if skip:
+                ids = step.input_ids
+                skipped = token_skip_mask(ids, [(0, n_rows, skip)], n_rows)
+                keep = keep & ~skipped.to(keep.device)
             out = torch.where(keep.unsqueeze(-1), steered, out)
         return out
 

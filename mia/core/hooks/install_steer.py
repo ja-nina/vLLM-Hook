@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from mia._profiler import PROF
+from mia.errors import MiaConfigurationError
 from mia.core.hooks.ops import register_graph_ops
 from mia.core.hooks.hosts import SteerHost
 from mia.core.hooks.install import (
@@ -17,6 +18,7 @@ from mia.core.hooks.install import (
 )
 from mia.core.hooks.registry import PinnedMirror, set_registry
 from mia.core.hooks.steer_routing_gpu import scatter_routing
+from mia.core.hooks.steer_skip import apply_skip_to_routing, resolve_skip_token_ids, token_skip_mask
 from mia.core.runtime.tp_shard import refuse_pipeline_parallel
 from mia.core.runner import StepView
 from mia.workers._common import iter_matched_modules
@@ -156,6 +158,10 @@ class SteerRegistry:
 
         self._any_gated = False
         self._step_cols: Optional[list] = None
+        # skip_token_ids: per batch composition, the (request index, ids) of requests that set it
+        self._skip_req_key: Optional[tuple] = None
+        self._skip_slots: list = []
+        self._skip_route_seq = 0
 
         self._gpu_routing_env = os.environ.get("MIA_STEER_GPU_ROUTING", "1") != "0"
         self.gpu_routing = self._gpu_routing_env and self.device.type == "cuda"
@@ -252,10 +258,55 @@ class SteerRegistry:
         base = (tuple(req_ids), tuple(int(x) for x in step.query_start_loc_np))
         if not self._any_gated:
             self._step_cols = None
-            return base
-        cols = self._resolve_step_cols(step)
-        self._step_cols = cols
-        return base + (tuple(cols),)
+            key = base
+        else:
+            cols = self._resolve_step_cols(step)
+            self._step_cols = cols
+            key = base + (tuple(cols),)
+        if self.skip_slots(step):
+            # The token mask depends on this step's token ids, which the key does not see
+            # (e.g. two prefill chunks of one prompt): never reuse the previous routing.
+            self._skip_route_seq += 1
+            key = key + (("skip_tokens", self._skip_route_seq),)
+        return key
+
+    def skip_slots(self, step: StepView) -> list:
+        """``[(request index, skip ids)]`` for the batch's requests that set skip_token_ids."""
+        key = tuple(step.req_ids)
+        if key != self._skip_req_key:
+            worker = _ACTIVE_WORKER_STEER
+            env_path = getattr(worker, "_env_config_path", None) if worker else None
+            slots = []
+            for i in range(step.num_reqs):
+                cfg = _resolve_steer_config((step.extra_args_for(i) or {}).get("steer"), env_path)
+                if cfg is None:
+                    continue
+                try:
+                    ids = resolve_skip_token_ids(cfg)
+                except ValueError as e:
+                    raise MiaConfigurationError(str(e)) from e
+                if ids:
+                    slots.append((i, ids))
+            self._skip_req_key, self._skip_slots = key, slots
+        return self._skip_slots
+
+    def post_route(self, step: StepView, width: int) -> None:
+        """After routing: unsteer the rows whose token id a request listed in skip_token_ids."""
+        slots = self.skip_slots(step)
+        if not slots:
+            return
+        qsl = step.query_start_loc_np
+        w = max(1, min(int(width), self.cap))
+        spans = [(int(qsl[i]), int(qsl[i + 1]), ids) for i, ids in slots]
+        try:
+            mask = token_skip_mask(step.input_ids, spans, w)
+        except ValueError as e:
+            raise MiaConfigurationError(str(e)) from e
+        apply_skip_to_routing(self.coeff_all, self.mode_all, mask)
+        if self.incremental_enabled and not self.gpu_routing:
+            # the incremental router tracks what it wrote; make it rewrite the masked rows next step
+            self.force_full_routing()
+        PROF.incr("steer.skip_tokens")
 
     def reset_pinned(self, width: Optional[int] = None) -> None:
         self._aperture.wait_current()

@@ -77,6 +77,8 @@ class StepView:
     seq_lens: torch.Tensor
     block_tables: tuple[torch.Tensor, ...]
     extra_args: Mapping[str, dict]
+    #: The step's input token ids (device, possibly padded past the real rows); None if unavailable.
+    input_ids: torch.Tensor | None = None
 
     def extra_args_for(self, index: int) -> dict | None:
         """Stashed extra_args for batch row `index`, or None."""
@@ -101,5 +103,6 @@ def step_view(runner, input_batch, stash: Mapping[str, dict]) -> StepView:
         seq_lens=input_batch.seq_lens[:n],
         block_tables=tuple(bt[:n] for bt in block_tables),
         extra_args=stash,
+        input_ids=getattr(input_batch, "input_ids", None),
     )
 

@@ -74,6 +74,7 @@ your worker uses are read.
 | `steering.phase` | `both` (default) · `prefill` · `decode` | which passes are steered |
 | `steering.positions` | `all_tokens` (default) · `last_token` | which tokens of a pass are steered |
 | `steering.apply_at_all_positions` | bool | older spelling of `positions` (`true` = `all_tokens`) |
+| `steering.skip_token_ids` | list of token ids (default none) | rows of the request holding one of these ids are not steered (e.g. a VLM's image placeholder tokens); part of the prefix-cache salt |
 | `steering.vector_path` | path, relative to the working directory | a `torch.save` dict: `"dir"` (hidden-size vector) and, for `adjust_rs`, `"avg_proj"` (scalar) |
 | `optimizations` | `{lever: value}` | sets a [performance lever](#tuning) unless its env var is already set |
 | `model_info` | any | descriptive only; MIA does not read it |

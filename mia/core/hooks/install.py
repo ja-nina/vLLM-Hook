@@ -571,6 +571,9 @@ def install_prepare_inputs_routing(model_runner, worker, build_routing_fn,
                         plans = build_routing_fn(step, registry)
                     with PROF.timed("graph.route.upload_h2d", tier=2):
                         registry.upload(width)
+            post_route = getattr(registry, "post_route", None)
+            if post_route is not None:
+                post_route(step, width)
             registry._pending_plans = plans
             registry._last_route_key = key
             registry._last_route_width = width
